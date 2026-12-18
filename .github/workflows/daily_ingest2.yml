@@ -2,8 +2,20 @@ name: Daily Ingest2
 
 on:
   schedule:
-    - cron: "0 12 * * *"   # 12:00 UTC (6 AM CST)
+    # Off the top of the hour: GitHub delays :00 schedules the most.
+    - cron: "23 11 * * *"   # 11:23 UTC (5:23 AM CST)
+    - cron: "23 15 * * *"   # 15:23 UTC backup run; re-loading a date is safe
   workflow_dispatch:
+    inputs:
+      target_dates:
+        description: "Backfill only: YYYYMMDD dates, comma separated (blank = normal run)"
+        required: false
+        default: ""
+
+# Never run two ingests at once; a second run waits for the first.
+concurrency:
+  group: daily-ingest
+  cancel-in-progress: false
 
 jobs:
   ingest:
@@ -48,6 +60,7 @@ jobs:
           SFTP_HOST: ${{ secrets.SFTP_HOST }}
           SFTP_USERNAME: ${{ secrets.SFTP_USERNAME }}
           SFTP_KEY_PATH: toast_sftp_key
+          TARGET_DATES: ${{ github.event.inputs.target_dates }}
           PYTHONUNBUFFERED: 1
         run: |
           python ingest_stores_pt2.py
