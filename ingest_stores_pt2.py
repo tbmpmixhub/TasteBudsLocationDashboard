@@ -8,18 +8,23 @@
 #   - Manual backfill: set TARGET_DATES to a comma/space separated list of YYYYMMDD dates
 #     (the "Run workflow" button in GitHub Actions has a field for this).
 #
+# Raw files: every downloaded CSV is also saved to Postgres (raw_archive.py, table
+# raw_toast_files) for 30 days. When SFTP no longer has a date, the archive copy is used.
+#
 # Only the most recent date (yesterday) is retried while Toast finishes publishing.
 # Older dates get one pass. The script exits with code 1 when any date is left
 # unloaded, so the GitHub Actions run shows as failed and GitHub sends an email.
 from dotenv import load_dotenv
 load_dotenv()
 
+import io
 import os
 import re
 import sys
 import time
 import paramiko
 import utils
+import raw_archive
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -34,6 +39,8 @@ EXCLUDED_STORES = {"217184"}  # 8301 Oak St (corporate/test), never has data
 SLEEP_SECONDS = 300   # 5 minutes between checks
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "60"))
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "5"))
+
+ARCHIVE_ERRORS: list[str] = []
 
 
 def business_dates() -> tuple[list[str], str | None]:
@@ -73,23 +80,41 @@ def ingest_pass(pending: dict[str, set[str]]) -> None:
                 try:
                     files = sftp.listdir(remote_dir)
                 except FileNotFoundError:
-                    print(f"  ⏳ {remote_dir}: no folder yet")
-                    continue
+                    files = []
 
-                item_remote = mod_remote = None
+                item_name = mod_name = None
                 for fname in files:
                     lower = fname.lower()
                     if "itemselectiondetails" in lower:
-                        item_remote = f"{remote_dir}/{fname}"
+                        item_name = fname
                     elif "modifiersselectiondetails" in lower:
-                        mod_remote = f"{remote_dir}/{fname}"
-                if not item_remote or not mod_remote:
-                    print(f"  ⏳ {remote_dir}: CSVs not published yet (found {files})")
-                    continue
+                        mod_name = fname
 
                 try:
-                    with sftp.open(item_remote, "rb") as items_f, sftp.open(mod_remote, "rb") as mods_f:
-                        items_df, mods_df = utils.load_data(items_f, mods_f)
+                    if item_name and mod_name:
+                        # Download once, archive the raw files, then parse from memory.
+                        with sftp.open(f"{remote_dir}/{item_name}", "rb") as f:
+                            item_bytes = f.read()
+                        with sftp.open(f"{remote_dir}/{mod_name}", "rb") as f:
+                            mod_bytes = f.read()
+                        source = "SFTP"
+                        try:
+                            raw_archive.save_file(store, date_str, item_name, item_bytes)
+                            raw_archive.save_file(store, date_str, mod_name, mod_bytes)
+                        except Exception as e:
+                            ARCHIVE_ERRORS.append(f"{remote_dir}: {e}")
+                            print(f"  ⚠️ {remote_dir}: could not archive raw files: {e}")
+                    else:
+                        # Not on SFTP (not published yet, or Toast already deleted it): try the archive.
+                        archived = raw_archive.load_files(store, date_str)
+                        item_bytes = next((b for n, b in archived.items() if "itemselectiondetails" in n.lower()), None)
+                        mod_bytes = next((b for n, b in archived.items() if "modifiersselectiondetails" in n.lower()), None)
+                        if item_bytes is None or mod_bytes is None:
+                            print(f"  ⏳ {remote_dir}: not on SFTP (found {files}) and not in archive")
+                            continue
+                        source = "archive"
+
+                    items_df, mods_df = utils.load_data(io.BytesIO(item_bytes), io.BytesIO(mod_bytes))
                     if items_df is None or items_df.empty:
                         # Toast publishes empty files for a day with no sales (store closed).
                         print(f"  ⚪ {remote_dir}: no sales in file (store closed?), nothing to load")
@@ -103,7 +128,7 @@ def ingest_pass(pending: dict[str, set[str]]) -> None:
                     report_date = items_df["Order Date"].dt.date.iloc[0]
                     location = items_df["Location"].iloc[0]
                     utils.save_report_data(report_date, location, report_df)
-                    print(f"  ✅ {remote_dir}: saved {len(report_df)} rows for '{location}' on {report_date}")
+                    print(f"  ✅ {remote_dir}: saved {len(report_df)} rows for '{location}' on {report_date} (from {source})")
                     remaining.discard(store)
                 except Exception as e:
                     print(f"  ⚠️ {remote_dir}: error, will retry: {e}")
@@ -125,6 +150,8 @@ def main() -> int:
 
     pending = {d: set(stores) for d in dates}
 
+    raw_archive.init_archive()
+
     # One pass over every date.
     ingest_pass(pending)
 
@@ -139,6 +166,14 @@ def main() -> int:
 
     print("\n===== Summary =====")
     failed = False
+    try:
+        purged = raw_archive.purge(datetime.now(BUSINESS_TZ).date())
+        print(f"🗄️ Raw file archive: purged {purged} files older than {raw_archive.ARCHIVE_DAYS} days; {raw_archive.stats()}")
+    except Exception as e:
+        ARCHIVE_ERRORS.append(f"purge/stats: {e}")
+    if ARCHIVE_ERRORS:
+        failed = True
+        print(f"❌ Raw file archive errors ({len(ARCHIVE_ERRORS)}): {ARCHIVE_ERRORS[:5]}")
     for d in dates:
         if pending[d]:
             failed = True
