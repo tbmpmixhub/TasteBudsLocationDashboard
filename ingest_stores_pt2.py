@@ -94,8 +94,10 @@ def ingest_pass(pending: dict[str, set[str]]) -> None:
                     if item_name and mod_name:
                         # Download once, archive the raw files, then parse from memory.
                         with sftp.open(f"{remote_dir}/{item_name}", "rb") as f:
+                            f.prefetch()  # pipelined reads; plain read() is ~10s per file
                             item_bytes = f.read()
                         with sftp.open(f"{remote_dir}/{mod_name}", "rb") as f:
+                            f.prefetch()  # pipelined reads; plain read() is ~10s per file
                             mod_bytes = f.read()
                         source = "SFTP"
                         try:
