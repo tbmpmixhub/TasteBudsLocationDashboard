@@ -1,7 +1,7 @@
 # This file runs on a schedule to retrieve files from Toast and upload data to the Postgres database on Digital Ocean.
 #
 # Which dates it loads:
-#   - Scheduled run: the last LOOKBACK_DAYS business dates, counted in Central time
+#   - Scheduled run: the last LOOKBACK_DAYS (default 5) business dates, counted in Central time
 #     (America/Chicago), ending yesterday. Re-loading a date is safe: save_report_data()
 #     replaces existing rows for that date + location. A late or missed run therefore
 #     repairs itself on the next run instead of leaving a permanent gap.
@@ -33,7 +33,7 @@ EXCLUDED_STORES = {"217184"}  # 8301 Oak St (corporate/test), never has data
 # Retry settings (apply to yesterday only)
 SLEEP_SECONDS = 300   # 5 minutes between checks
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "60"))
-LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "3"))
+LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "5"))
 
 
 def business_dates() -> tuple[list[str], str | None]:
